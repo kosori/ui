@@ -1,6 +1,7 @@
 'use client';
 
 import { Checkbox as CheckboxPrimitive } from '@base-ui/react/checkbox';
+import { useDirection } from '@base-ui/react/direction-provider';
 import { Drawer as DrawerPrimitive } from '@base-ui/react/drawer';
 import { mergeProps } from '@base-ui/react/merge-props';
 import { Radio as RadioPrimitive } from '@base-ui/react/radio';
@@ -30,6 +31,12 @@ const directionMap: Record<
   top: 'up',
 };
 
+const rtlDirectionMap: typeof directionMap = {
+  ...directionMap,
+  left: 'right',
+  right: 'left',
+};
+
 export const DrawerCreateHandle: typeof DrawerPrimitive.createHandle =
   DrawerPrimitive.createHandle;
 
@@ -40,10 +47,14 @@ export function Drawer({
 }: DrawerPrimitive.Root.Props & {
   position?: DrawerPosition;
 }): React.ReactElement {
+  const direction = useDirection();
+  const defaultSwipeDirection =
+    direction === 'rtl' ? rtlDirectionMap[position] : directionMap[position];
+
   return (
     <DrawerContext.Provider value={{ position }}>
       <DrawerPrimitive.Root
-        swipeDirection={swipeDirection ?? directionMap[position]}
+        swipeDirection={swipeDirection ?? defaultSwipeDirection}
         {...props}
       />
     </DrawerContext.Provider>
@@ -81,8 +92,8 @@ export function DrawerSwipeArea({
         'fixed z-50 touch-none',
         position === 'bottom' && 'inset-x-0 bottom-0 h-8',
         position === 'top' && 'inset-x-0 top-0 h-8',
-        position === 'left' && 'inset-y-0 left-0 w-8',
-        position === 'right' && 'inset-y-0 right-0 w-8',
+        position === 'left' && 'inset-y-0 start-0 w-8',
+        position === 'right' && 'inset-y-0 end-0 w-8',
         className
       )}
       data-slot='drawer-swipe-area'
@@ -122,13 +133,14 @@ export function DrawerViewport({
         'fixed inset-0 z-50 [--bleed:--spacing(12)] [--inset:0px]',
         'touch-none',
         position === 'bottom' &&
-          'grid grid-rows-[1fr_auto] pt-[max(--spacing(2),env(safe-area-inset-top,0px))]',
+          'grid grid-rows-[1fr_auto] pt-[max(--spacing(2),env(safe-area-inset-top,0px))] after:pointer-events-none after:fixed after:inset-x-0 after:bottom-0 after:h-(--bleed) after:bg-popover has-[[data-swiping]]:after:opacity-0 data-closed:after:opacity-0',
         position === 'top' && 'grid grid-rows-[auto_1fr] pb-12',
         position === 'left' && 'flex justify-start',
         position === 'right' && 'flex justify-end',
         variant === 'inset' && 'px-(--inset) sm:[--inset:--spacing(4)]',
         variant === 'inset' && position !== 'bottom' && 'pt-(--inset)',
         variant === 'inset' && position !== 'top' && 'pb-(--inset)',
+        variant === 'inset' && position === 'bottom' && 'sm:after:hidden',
         className
       )}
       data-slot='drawer-viewport'
@@ -165,13 +177,13 @@ export function DrawerPopup({
             'relative flex max-h-full min-h-0 w-full min-w-0 flex-col bg-popover not-dark:bg-clip-padding text-popover-foreground shadow-lg/5 outline-none transition-[transform,box-shadow,height,background-color] duration-[var(--duration-standard,240ms)] ease-[var(--ease-spring,cubic-bezier(0.32,0.72,0,1))] will-change-transform [--peek:calc(--spacing(6)-1px)] [--scale-base:calc(max(0,1-(var(--nested-drawers)*var(--stack-step))))] [--scale:clamp(0,calc(var(--scale-base)+(var(--stack-step)*var(--stack-progress))),1)] [--shrink:calc(1-var(--scale))] [--stack-peek-offset:max(0px,calc((var(--nested-drawers)-var(--stack-progress))*var(--peek)))] [--stack-progress:clamp(0,var(--drawer-swipe-progress),1)] [--stack-step:0.05] before:pointer-events-none before:absolute before:inset-0 before:shadow-[0_1px_--theme(--color-black/4%)] after:pointer-events-none after:absolute after:bg-popover data-swiping:select-none data-nested-drawer-open:overflow-hidden data-nested-drawer-open:bg-[color-mix(in_srgb,var(--popover),var(--color-black)_calc(2%*(var(--nested-drawers)-var(--stack-progress))))] data-ending-style:shadow-transparent data-starting-style:shadow-transparent data-swipe-dismiss:duration-[var(--duration-drawer,450ms)] data-swiping:duration-[var(--duration-drawer,450ms)] motion-reduce:transition-none dark:data-nested-drawer-open:bg-[color-mix(in_srgb,var(--popover),var(--color-black)_calc(6%*(var(--nested-drawers)-var(--stack-progress))))] dark:before:shadow-[0_-1px_--theme(--color-white/6%)]',
             'touch-none',
             position === 'bottom' &&
-              'transform-[translateY(calc(var(--keyboard-snap-offset)+var(--drawer-swipe-movement-y)))] motion-safe:data-ending-style:transform-[translateY(calc(100%+env(safe-area-inset-bottom,0px)+var(--inset)))] motion-safe:data-starting-style:transform-[translateY(calc(100%+env(safe-area-inset-bottom,0px)+var(--inset)))] row-start-2 -mb-[max(0px,calc(var(--keyboard-snap-offset)+clamp(0,1,var(--keyboard-snap-offset)/1px)*var(--drawer-swipe-movement-y,0px)))] border-t pb-[max(0px,calc(max(env(safe-area-inset-bottom,0px),var(--drawer-keyboard-inset,0px))+var(--keyboard-snap-offset)+clamp(0,1,var(--keyboard-snap-offset)/1px)*var(--drawer-swipe-movement-y,0px)))] not-data-starting-style:not-data-ending-style:transition-[transform,box-shadow,height,background-color,margin,padding] [--keyboard-snap-offset:max(0px,calc(var(--drawer-snap-point-offset,0px)-var(--drawer-keyboard-inset,0px)))] after:inset-x-0 after:top-full after:h-(--bleed) has-data-[slot=drawer-bar]:pt-2 data-ending-style:mb-0 data-starting-style:mb-0 data-ending-style:pb-0 data-starting-style:pb-0 motion-reduce:not-data-starting-style:not-data-ending-style:transition-none',
+              'transform-[translateY(calc(var(--keyboard-snap-offset)+var(--drawer-swipe-movement-y)))] motion-safe:data-ending-style:transform-[translateY(calc(100%+env(safe-area-inset-bottom,0px)+var(--inset)))] motion-safe:data-starting-style:transform-[translateY(calc(100%+env(safe-area-inset-bottom,0px)+var(--inset)))] z-1 row-start-2 -mb-[max(0px,calc(var(--keyboard-snap-offset)+clamp(0,1,var(--keyboard-snap-offset)/1px)*var(--drawer-swipe-movement-y,0px)))] border-t pb-[max(0px,calc(max(env(safe-area-inset-bottom,0px),var(--drawer-keyboard-inset,0px))+var(--keyboard-snap-offset)+clamp(0,1,var(--keyboard-snap-offset)/1px)*var(--drawer-swipe-movement-y,0px)))] not-data-starting-style:not-data-ending-style:transition-[transform,box-shadow,height,background-color,margin,padding] [--keyboard-snap-offset:max(0px,calc(var(--drawer-snap-point-offset,0px)-var(--drawer-keyboard-inset,0px)))] after:inset-x-0 after:top-full after:h-(--bleed) has-data-[slot=drawer-bar]:pt-2 data-ending-style:mb-0 data-starting-style:mb-0 data-ending-style:pb-0 data-starting-style:pb-0 motion-reduce:not-data-starting-style:not-data-ending-style:transition-none',
             position === 'top' &&
               'motion-safe:data-starting-style:transform-[translateY(calc(-100%-var(--inset)))] motion-safe:data-ending-style:transform-[translateY(calc(-100%-var(--inset)))] transform-[translateY(var(--drawer-swipe-movement-y))] border-b after:inset-x-0 after:bottom-full after:h-(--bleed) has-data-[slot=drawer-bar]:pb-2',
             position === 'left' &&
-              'motion-safe:data-starting-style:transform-[translateX(calc(-100%-var(--inset)))] motion-safe:data-ending-style:transform-[translateX(calc(-100%-var(--inset)))] transform-[translateX(var(--drawer-swipe-movement-x))] w-[calc(100%-(--spacing(12)))] max-w-md border-e after:inset-y-0 after:end-full after:w-(--bleed) has-data-[slot=drawer-bar]:pe-2',
+              'motion-safe:data-starting-style:transform-[translateX(calc(-100%-var(--inset)))] motion-safe:data-ending-style:transform-[translateX(calc(-100%-var(--inset)))] transform-[translateX(var(--drawer-swipe-movement-x))] motion-safe:rtl:data-starting-style:transform-[translateX(calc(100%+var(--inset)))] motion-safe:rtl:data-ending-style:transform-[translateX(calc(100%+var(--inset)))] w-[calc(100%-(--spacing(12)))] max-w-md border-e after:inset-y-0 after:end-full after:w-(--bleed) has-data-[slot=drawer-bar]:pe-2',
             position === 'right' &&
-              'transform-[translateX(var(--drawer-swipe-movement-x))] motion-safe:data-ending-style:transform-[translateX(calc(100%+var(--inset)))] motion-safe:data-starting-style:transform-[translateX(calc(100%+var(--inset)))] col-start-2 w-[calc(100%-(--spacing(12)))] max-w-md border-s after:inset-y-0 after:start-full after:w-(--bleed) has-data-[slot=drawer-bar]:ps-2',
+              'transform-[translateX(var(--drawer-swipe-movement-x))] motion-safe:data-ending-style:transform-[translateX(calc(100%+var(--inset)))] motion-safe:data-starting-style:transform-[translateX(calc(100%+var(--inset)))] motion-safe:rtl:data-starting-style:transform-[translateX(calc(-100%-var(--inset)))] motion-safe:rtl:data-ending-style:transform-[translateX(calc(-100%-var(--inset)))] col-start-2 w-[calc(100%-(--spacing(12)))] max-w-md border-s after:inset-y-0 after:start-full after:w-(--bleed) has-data-[slot=drawer-bar]:ps-2',
             variant !== 'straight' &&
               cn(
                 position === 'bottom' && 'rounded-t-2xl',
@@ -203,9 +215,9 @@ export function DrawerPopup({
             position === 'top' &&
               'data-nested-drawer-open:transform-[translateY(calc(var(--drawer-swipe-movement-y)+var(--stack-peek-offset)+(var(--shrink)*var(--height))))_scale(var(--scale))] origin-[50%_var(--inset)]',
             position === 'left' &&
-              'data-nested-drawer-open:transform-[translateX(calc(var(--drawer-swipe-movement-x)+var(--stack-peek-offset)))_scale(var(--scale))] origin-right',
+              'data-nested-drawer-open:transform-[translateX(calc(var(--drawer-swipe-movement-x)+var(--stack-peek-offset)))_scale(var(--scale))] rtl:data-nested-drawer-open:transform-[translateX(calc(var(--drawer-swipe-movement-x)-var(--stack-peek-offset)))_scale(var(--scale))] origin-right rtl:origin-left',
             position === 'right' &&
-              'data-nested-drawer-open:transform-[translateX(calc(var(--drawer-swipe-movement-x)-var(--stack-peek-offset)))_scale(var(--scale))] origin-left',
+              'data-nested-drawer-open:transform-[translateX(calc(var(--drawer-swipe-movement-x)-var(--stack-peek-offset)))_scale(var(--scale))] rtl:data-nested-drawer-open:transform-[translateX(calc(var(--drawer-swipe-movement-x)+var(--stack-peek-offset)))_scale(var(--scale))] origin-left rtl:origin-right',
             className
           )}
           data-slot='drawer-popup'
@@ -381,8 +393,8 @@ export function DrawerBar({
         : 'inset-x-0 before:h-1 before:w-12',
       position === 'top' && 'bottom-0',
       position === 'bottom' && 'top-0',
-      position === 'left' && 'right-0',
-      position === 'right' && 'left-0',
+      position === 'left' && 'end-0',
+      position === 'right' && 'start-0',
       className
     ),
     'data-slot': 'drawer-bar',
@@ -511,7 +523,7 @@ export function DrawerMenuTrigger({
       {...props}
     >
       {children}
-      <IconChevronRight className='ms-auto -me-0.5 opacity-80' />
+      <IconChevronRight className='ms-auto -me-0.5 opacity-80 rtl:rotate-180' />
     </DrawerTrigger>
   );
 }

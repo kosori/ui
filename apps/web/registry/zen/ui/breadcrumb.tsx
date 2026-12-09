@@ -85,7 +85,7 @@ export function BreadcrumbSeparator({
       role='presentation'
       {...props}
     >
-      {children ?? <IconChevronRight />}
+      {children ?? <IconChevronRight className='rtl:rotate-180' />}
     </li>
   );
 }
