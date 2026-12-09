@@ -1,7 +1,14 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { chromium, type Locator, type Page } from 'playwright';
+import {
+  type Browser,
+  type BrowserContext,
+  chromium,
+  type Locator,
+  type Page,
+} from 'playwright';
 import {
   CAPTURE_DIR,
   CAPTURE_SCHEMES,
@@ -277,10 +284,13 @@ const sampleOpacityWhile = async (
     }
   })();
 
-  await action();
-  await new Promise((resolve) => setTimeout(resolve, settleMs));
-  state.running = false;
-  await poll;
+  try {
+    await action();
+    await new Promise((resolve) => setTimeout(resolve, settleMs));
+  } finally {
+    state.running = false;
+    await poll;
+  }
 
   return samples;
 };
@@ -524,6 +534,33 @@ const expectSameBounds = (
   }
 };
 
+/** A CSS-pixel box used to clip a page screenshot. */
+type ClipBox = { height: number; width: number; x: number; y: number };
+
+/** The smallest box containing both boxes. */
+const unionClipBox = (a: ClipBox, b: ClipBox): ClipBox => {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  const right = Math.max(a.x + a.width, b.x + b.width);
+  const bottom = Math.max(a.y + a.height, b.y + b.height);
+
+  return { height: bottom - y, width: right - x, x, y };
+};
+
+/** Clamp a box to the capture viewport so no screenshot region falls outside it. */
+const clampClipBox = (
+  box: ClipBox,
+  viewportWidth = 1440,
+  viewportHeight = 1000
+): ClipBox => {
+  const x = Math.max(0, Math.floor(box.x));
+  const y = Math.max(0, Math.floor(box.y));
+  const right = Math.min(viewportWidth, Math.ceil(box.x + box.width));
+  const bottom = Math.min(viewportHeight, Math.ceil(box.y + box.height));
+
+  return { height: bottom - y, width: right - x, x, y };
+};
+
 /**
  * Sample an element's visual box every frame for a short window, so a size
  * change can be told apart from an abrupt jump. The layout width is sampled
@@ -670,15 +707,44 @@ const port = Number(process.env.VISUAL_PORT ?? 3210);
 /** The docs server to capture, either external or started for this run. */
 type Server = {
   baseUrl: string;
-  stop: () => void;
+  stop: () => Promise<void>;
+};
+
+/**
+ * Fail before spawning anything when the browser or dev server cannot run,
+ * so a broken environment never destroys existing proof captures.
+ */
+const preflight = () => {
+  const browserPath = chromium.executablePath();
+
+  if (!existsSync(browserPath)) {
+    throw new Error(
+      `Chromium is not installed (expected at ${browserPath}). Run \`bunx playwright install chromium\` from apps/web (CI installs it for you), then retry.`
+    );
+  }
+
+  const nextPath = join(webDir, 'node_modules/.bin/next');
+
+  if (!existsSync(nextPath)) {
+    throw new Error(
+      `Next.js dev server binary not found at ${nextPath}. Run \`bun install\` from the repository root, then retry.`
+    );
+  }
 };
 
 /** Poll an origin until it answers, so a cold dev server is not a failure. */
 const waitForServer = async (
   url: string,
   timeoutMs = 300_000,
-  deadline = Date.now() + timeoutMs
+  deadline = Date.now() + timeoutMs,
+  childExit?: () => string | null
 ): Promise<void> => {
+  const exited = childExit?.();
+
+  if (exited) {
+    throw new Error(`${url} never answered: dev server ${exited}`);
+  }
+
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(Math.min(deadline - Date.now(), 120_000)),
@@ -695,7 +761,7 @@ const waitForServer = async (
   }
 
   await new Promise((resolve) => setTimeout(resolve, 1000));
-  await waitForServer(url, timeoutMs, deadline);
+  await waitForServer(url, timeoutMs, deadline, childExit);
 };
 
 /** Reuse a running docs app when given one, otherwise start it from source. */
@@ -704,7 +770,7 @@ const startServer = async (): Promise<Server> => {
 
   if (externalBaseUrl) {
     await waitForServer(`${externalBaseUrl}/docs/zen`);
-    return { baseUrl: externalBaseUrl, stop: () => undefined };
+    return { baseUrl: externalBaseUrl, stop: async () => undefined };
   }
 
   const child = spawn(
@@ -712,26 +778,68 @@ const startServer = async (): Promise<Server> => {
     ['dev', '--port', String(port)],
     {
       cwd: webDir,
+      detached: true,
       env: { ...process.env, NEXT_TELEMETRY_DISABLED: '1' },
       stdio: 'inherit',
     }
   );
   const baseUrl = `http://localhost:${port}`;
+  let exitInfo: string | null = null;
+  const exited = new Promise<void>((resolve) => {
+    child.once('exit', (code, signal) => {
+      exitInfo = `exited (code ${code}, signal ${signal})`;
+      resolve();
+    });
+    child.once('error', (error) => {
+      exitInfo = `failed to start (${error instanceof Error ? error.message : String(error)})`;
+      resolve();
+    });
+  });
+  const killGroup = (signal: NodeJS.Signals) => {
+    if (child.pid === undefined) {
+      child.kill(signal);
+      return;
+    }
+
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  };
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+
+    killGroup('SIGTERM');
+    const graceful = await Promise.race([
+      exited.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 5000)),
+    ]);
+
+    if (!graceful) {
+      killGroup('SIGKILL');
+      await exited;
+    }
+  };
 
   try {
-    await waitForServer(`${baseUrl}/docs/zen`);
+    await waitForServer(`${baseUrl}/docs/zen`, 300_000, undefined, () => {
+      if (exitInfo !== null) {
+        return exitInfo;
+      }
+
+      return child.exitCode !== null || child.signalCode !== null
+        ? `exited (code ${child.exitCode}, signal ${child.signalCode})`
+        : null;
+    });
   } catch (error) {
-    child.kill('SIGTERM');
+    await stop();
     throw error;
   }
 
-  return {
-    baseUrl,
-    stop: () => {
-      child.kill('SIGTERM');
-      child.unref();
-    },
-  };
+  return { baseUrl, stop };
 };
 
 /**
@@ -748,48 +856,88 @@ const main = async () => {
     : manifest;
   const expected = captures.length * CAPTURE_SCHEMES.length;
 
-  await rm(outputDir, { force: true, recursive: true });
+  preflight();
 
-  const server = await startServer();
-  const browser = await chromium.launch();
+  let server: Server | undefined;
+  let browser: Browser | undefined;
   const failures: string[] = [];
+
+  /** Close the browser and dev server, letting neither failure mask the other. */
+  const teardown = async () => {
+    await Promise.allSettled([
+      browser?.close() ?? Promise.resolve(),
+      server?.stop() ?? Promise.resolve(),
+    ]);
+  };
+  const onSignal = (signal: NodeJS.Signals) => {
+    teardown().finally(() => {
+      process.exit(signal === 'SIGINT' ? 130 : 143);
+    });
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
 
   /** Open an Example page with the browser's reduced-motion preference set. */
   const openReducedMotionPage = async (
     route: string,
     colorScheme: (typeof CAPTURE_SCHEMES)[number]
   ) => {
-    const context = await browser.newContext({
+    if (!(browser && server)) {
+      throw new Error('Capture browser/server not started');
+    }
+
+    const activeBrowser = browser;
+    const activeServer = server;
+    const context = await activeBrowser.newContext({
       colorScheme,
       reducedMotion: 'reduce',
     });
     const page = await context.newPage();
-    await page.goto(`${server.baseUrl}${route}`, { waitUntil: 'load' });
+    await page.goto(`${activeServer.baseUrl}${route}`, { waitUntil: 'load' });
     await page.waitForLoadState('networkidle');
     return { context, page };
   };
 
   /** Capture every Example in one scheme, reusing one page for the whole run. */
   const captureScheme = async (scheme: (typeof CAPTURE_SCHEMES)[number]) => {
+    if (!(browser && server)) {
+      throw new Error('Capture browser/server not started');
+    }
+
+    const activeBrowser = browser;
+    const activeServer = server;
     await mkdir(join(outputDir, scheme), { recursive: true });
 
-    const context = await browser.newContext({
-      colorScheme: scheme,
-      deviceScaleFactor: 1,
-      viewport: { height: 1000, width: 1440 },
-    });
-    await context.addInitScript(
-      (theme) => window.localStorage.setItem('theme', theme),
-      scheme
-    );
+    let context: BrowserContext | undefined;
+    let page: Page;
 
-    const page = await context.newPage();
+    try {
+      context = await activeBrowser.newContext({
+        colorScheme: scheme,
+        deviceScaleFactor: 1,
+        viewport: { height: 1000, width: 1440 },
+      });
+      await context.addInitScript(
+        (theme) => window.localStorage.setItem('theme', theme),
+        scheme
+      );
+
+      page = await context.newPage();
+    } catch (error) {
+      await context?.close().catch(() => undefined);
+      throw error;
+    }
+
     page.setDefaultTimeout(60_000);
 
     for (const { example, route } of captures) {
+      console.log(`${scheme}/${example}: start`);
+
       try {
         // biome-ignore lint/performance/noAwaitInLoops: one page navigates at a time, keeping captures ordered and memory-bounded
-        await page.goto(`${server.baseUrl}${route}`, { waitUntil: 'load' });
+        await page.goto(`${activeServer.baseUrl}${route}`, {
+          waitUntil: 'load',
+        });
         await page.waitForLoadState('networkidle');
         await page.waitForFunction(
           (dark) =>
@@ -800,6 +948,12 @@ const main = async () => {
 
         const preview = page.locator(captureSelector(example));
         await preview.waitFor({ state: 'visible' });
+
+        let heroOverlayExample: OverlayExample | undefined;
+        let heroPopupSelector = '';
+        let heroTrigger: Locator | undefined;
+        let heroOpenAction: OverlayOpenAction = 'click';
+        let heroClip: ClipBox | undefined;
 
         if (example === 'accordion' || example === 'collapsible') {
           await page.waitForLoadState('networkidle');
@@ -1022,94 +1176,99 @@ const main = async () => {
 
           const { context: reducedContext, page: reducedPage } =
             await openReducedMotionPage(route, scheme);
-          const reducedPreview = reducedPage.locator(captureSelector(example));
-          const reducedTrigger = reducedPreview
-            .locator(`[data-slot="${example}-trigger"]`)
-            .first();
-          const reducedPanel = reducedPreview
-            .locator(`[data-slot="${panelSlot}"]`)
-            .first();
-          await reducedTrigger.click();
           try {
+            const reducedPreview = reducedPage.locator(
+              captureSelector(example)
+            );
+            const reducedTrigger = reducedPreview
+              .locator(`[data-slot="${example}-trigger"]`)
+              .first();
+            const reducedPanel = reducedPreview
+              .locator(`[data-slot="${panelSlot}"]`)
+              .first();
+            await reducedTrigger.click();
+            try {
+              await reducedPage.waitForFunction(
+                (selector) =>
+                  document
+                    .querySelector(selector)
+                    ?.getAttribute('aria-expanded') === 'true',
+                triggerSelector,
+                { timeout: 5000 }
+              );
+            } catch (error) {
+              throw new Error(`${example} did not open with reduced motion`, {
+                cause: error,
+              });
+            }
+            const reducedOpenHeight = await waitForHeight(
+              reducedPanel,
+              (height) => height > 1,
+              `${example} reduced-motion open`,
+              500
+            );
+            if (reducedOpenHeight < expandedHeight * 0.9) {
+              throw new Error(
+                `${example} travelled to ${reducedOpenHeight} with reduced motion`
+              );
+            }
+            const reducedState = await reducedPanel.evaluate((element) => {
+              const style = getComputedStyle(element);
+              return {
+                durations: style.transitionDuration,
+                overflow: style.overflow,
+                property: style.transitionProperty,
+              };
+            });
+            const moving = reducedState.durations
+              .split(',')
+              .some((duration) => Number.parseFloat(duration) > 0);
+            if (reducedState.property !== 'none' && moving) {
+              throw new Error(
+                `${example} retains a transition with reduced motion`
+              );
+            }
+            if (reducedState.overflow === 'hidden') {
+              throw new Error(
+                `${example} clips content with reduced motion when open`
+              );
+            }
+            if (
+              !(await reducedTrigger.evaluate(
+                (element) => element === document.activeElement
+              ))
+            ) {
+              throw new Error(
+                `${example} lost trigger focus with reduced motion`
+              );
+            }
+            await reducedTrigger.click();
             await reducedPage.waitForFunction(
               (selector) =>
                 document
                   .querySelector(selector)
-                  ?.getAttribute('aria-expanded') === 'true',
+                  ?.getAttribute('aria-expanded') === 'false',
               triggerSelector,
               { timeout: 5000 }
             );
-          } catch (error) {
-            throw new Error(`${example} did not open with reduced motion`, {
-              cause: error,
-            });
-          }
-          const reducedOpenHeight = await waitForHeight(
-            reducedPanel,
-            (height) => height > 1,
-            `${example} reduced-motion open`,
-            500
-          );
-          if (reducedOpenHeight < expandedHeight * 0.9) {
-            throw new Error(
-              `${example} travelled to ${reducedOpenHeight} with reduced motion`
+            await waitForHeight(
+              reducedPanel,
+              (height) => height <= 1,
+              `${example} reduced-motion close`,
+              500
             );
+            if (
+              !(await reducedTrigger.evaluate(
+                (element) => element === document.activeElement
+              ))
+            ) {
+              throw new Error(
+                `${example} lost trigger focus when closed with reduced motion`
+              );
+            }
+          } finally {
+            await reducedContext.close();
           }
-          const reducedState = await reducedPanel.evaluate((element) => {
-            const style = getComputedStyle(element);
-            return {
-              durations: style.transitionDuration,
-              overflow: style.overflow,
-              property: style.transitionProperty,
-            };
-          });
-          const moving = reducedState.durations
-            .split(',')
-            .some((duration) => Number.parseFloat(duration) > 0);
-          if (reducedState.property !== 'none' && moving) {
-            throw new Error(
-              `${example} retains a transition with reduced motion`
-            );
-          }
-          if (reducedState.overflow === 'hidden') {
-            throw new Error(
-              `${example} clips content with reduced motion when open`
-            );
-          }
-          if (
-            !(await reducedTrigger.evaluate(
-              (element) => element === document.activeElement
-            ))
-          ) {
-            throw new Error(
-              `${example} lost trigger focus with reduced motion`
-            );
-          }
-          await reducedTrigger.click();
-          await reducedPage.waitForFunction(
-            (selector) =>
-              document
-                .querySelector(selector)
-                ?.getAttribute('aria-expanded') === 'false',
-            triggerSelector,
-            { timeout: 5000 }
-          );
-          await waitForHeight(
-            reducedPanel,
-            (height) => height <= 1,
-            `${example} reduced-motion close`,
-            500
-          );
-          if (
-            !(await reducedTrigger.evaluate(
-              (element) => element === document.activeElement
-            ))
-          ) {
-            throw new Error(
-              `${example} lost trigger focus when closed with reduced motion`
-            );
-          }
-          await reducedContext.close();
         }
 
         if (example === 'tabs') {
@@ -1285,240 +1444,270 @@ const main = async () => {
 
           const { context: reducedContext, page: reducedPage } =
             await openReducedMotionPage(route, scheme);
-          const reducedPreview = reducedPage.locator(captureSelector(example));
-          const reducedIndicator = reducedPreview.locator(
-            '[data-slot="tab-indicator"]'
-          );
-          if ((await reducedIndicator.count()) !== 1) {
-            throw new Error(
-              'Reduced-motion Tabs rendered more than one highlight element'
+          try {
+            const reducedPreview = reducedPage.locator(
+              captureSelector(example)
             );
-          }
-          const reducedTabs = reducedPreview.locator('[data-slot="tabs-tab"]');
-          const reducedSecond = reducedTabs.nth(1);
-          await reducedSecond.click();
-          await reducedPage.waitForFunction(
-            (selector) =>
-              document
-                .querySelector(selector)
-                ?.getAttribute('aria-selected') === 'true',
-            `${captureSelector(example)} [data-slot="tabs-tab"]:nth-of-type(2)`,
-            { timeout: 5000 }
-          );
-          await reducedPage.evaluate(
-            () =>
-              new Promise((resolve) => requestAnimationFrame(() => resolve(1)))
-          );
-          expectSameBounds(
-            await boundsOf(reducedIndicator),
-            await boundsOf(reducedSecond),
-            'Reduced-motion Tabs highlight'
-          );
+            const reducedIndicator = reducedPreview.locator(
+              '[data-slot="tab-indicator"]'
+            );
+            if ((await reducedIndicator.count()) !== 1) {
+              throw new Error(
+                'Reduced-motion Tabs rendered more than one highlight element'
+              );
+            }
+            const reducedTabs = reducedPreview.locator(
+              '[data-slot="tabs-tab"]'
+            );
+            const reducedSecond = reducedTabs.nth(1);
+            await reducedSecond.click();
+            await reducedPage.waitForFunction(
+              (selector) =>
+                document
+                  .querySelector(selector)
+                  ?.getAttribute('aria-selected') === 'true',
+              `${captureSelector(example)} [data-slot="tabs-tab"]:nth-of-type(2)`,
+              { timeout: 5000 }
+            );
+            await reducedPage.evaluate(
+              () =>
+                new Promise((resolve) =>
+                  requestAnimationFrame(() => resolve(1))
+                )
+            );
+            expectSameBounds(
+              await boundsOf(reducedIndicator),
+              await boundsOf(reducedSecond),
+              'Reduced-motion Tabs highlight'
+            );
 
-          const reducedFirst = reducedTabs.nth(0);
-          await reducedFirst.click();
-          await reducedFirst.focus();
-          await reducedPage.keyboard.press('ArrowRight');
-          await reducedPage.keyboard.press('Enter');
-          await reducedPage.waitForFunction(
-            (selector) =>
-              document
-                .querySelector(selector)
-                ?.getAttribute('aria-selected') === 'true',
-            `${captureSelector(example)} [data-slot="tabs-tab"]:nth-of-type(2)`,
-            { timeout: 5000 }
-          );
-          await reducedPage.evaluate(
-            () =>
-              new Promise((resolve) => requestAnimationFrame(() => resolve(1)))
-          );
-          expectSameBounds(
-            await boundsOf(reducedIndicator),
-            await boundsOf(reducedSecond),
-            'Reduced-motion Tabs keyboard highlight'
-          );
-          if (
-            !(await reducedSecond.evaluate(
-              (element) => element === document.activeElement
-            ))
-          ) {
-            throw new Error(
-              'Reduced-motion Tabs lost keyboard focus after navigation'
+            const reducedFirst = reducedTabs.nth(0);
+            await reducedFirst.click();
+            await reducedFirst.focus();
+            await reducedPage.keyboard.press('ArrowRight');
+            await reducedPage.keyboard.press('Enter');
+            await reducedPage.waitForFunction(
+              (selector) =>
+                document
+                  .querySelector(selector)
+                  ?.getAttribute('aria-selected') === 'true',
+              `${captureSelector(example)} [data-slot="tabs-tab"]:nth-of-type(2)`,
+              { timeout: 5000 }
             );
+            await reducedPage.evaluate(
+              () =>
+                new Promise((resolve) =>
+                  requestAnimationFrame(() => resolve(1))
+                )
+            );
+            expectSameBounds(
+              await boundsOf(reducedIndicator),
+              await boundsOf(reducedSecond),
+              'Reduced-motion Tabs keyboard highlight'
+            );
+            if (
+              !(await reducedSecond.evaluate(
+                (element) => element === document.activeElement
+              ))
+            ) {
+              throw new Error(
+                'Reduced-motion Tabs lost keyboard focus after navigation'
+              );
+            }
+          } finally {
+            await reducedContext.close();
           }
-          await reducedContext.close();
         }
 
         if (example === 'button') {
-          const touchContext = await browser.newContext({
-            hasTouch: true,
-            isMobile: true,
-            viewport: { height: 1000, width: 1440 },
-          });
-          const touchPage = await touchContext.newPage();
-          await touchPage.goto(`${server.baseUrl}${route}`, {
-            waitUntil: 'load',
-          });
-          await touchPage.waitForLoadState('networkidle');
-          const touchButton = touchPage
-            .locator(captureSelector(example))
-            .getByRole('button', { name: 'Button' });
-          const touchBounds = await touchButton.boundingBox();
-          if (!touchBounds) {
-            throw new Error('Touch target has no visible bounds');
-          }
-          const touchSession = await touchContext.newCDPSession(touchPage);
-          await touchButton.evaluate((element) => {
-            element.addEventListener('pointerdown', (event) => {
-              (element as HTMLElement).dataset.touchPointerType = (
-                event as PointerEvent
-              ).pointerType;
+          let touchPointer: string | undefined;
+          let touchScale = 0;
+          let touchContext: BrowserContext | undefined;
+          try {
+            touchContext = await activeBrowser.newContext({
+              hasTouch: true,
+              isMobile: true,
+              viewport: { height: 1000, width: 1440 },
             });
-          });
-          await touchSession.send('Input.dispatchTouchEvent', {
-            touchPoints: [
-              {
-                id: 0,
-                x: touchBounds.x + touchBounds.width / 2,
-                y: touchBounds.y + touchBounds.height / 2,
-              },
-            ],
-            type: 'touchStart',
-          });
-          const touchScale = await waitForScale(
-            touchButton,
-            (scale) => scale < 0.975,
-            'Touch press'
-          );
-          const touchPointer = await touchButton.evaluate(
-            (element) => (element as HTMLElement).dataset.touchPointerType
-          );
-          await touchSession.send('Input.dispatchTouchEvent', {
-            touchPoints: [],
-            type: 'touchEnd',
-          });
-          await waitForScale(
-            touchButton,
-            (scale) => scale > 0.995,
-            'Touch release'
-          );
-          await touchSession.detach();
-          await touchContext.close();
+            const touchPage = await touchContext.newPage();
+            await touchPage.goto(`${activeServer.baseUrl}${route}`, {
+              waitUntil: 'load',
+            });
+            await touchPage.waitForLoadState('networkidle');
+            const touchButton = touchPage
+              .locator(captureSelector(example))
+              .getByRole('button', { name: 'Button' });
+            const touchBounds = await touchButton.boundingBox();
+            if (!touchBounds) {
+              throw new Error('Touch target has no visible bounds');
+            }
+            const touchSession = await touchContext.newCDPSession(touchPage);
+            await touchButton.evaluate((element) => {
+              element.addEventListener('pointerdown', (event) => {
+                (element as HTMLElement).dataset.touchPointerType = (
+                  event as PointerEvent
+                ).pointerType;
+              });
+            });
+            await touchSession.send('Input.dispatchTouchEvent', {
+              touchPoints: [
+                {
+                  id: 0,
+                  x: touchBounds.x + touchBounds.width / 2,
+                  y: touchBounds.y + touchBounds.height / 2,
+                },
+              ],
+              type: 'touchStart',
+            });
+            touchScale = await waitForScale(
+              touchButton,
+              (scale) => scale < 0.975,
+              'Touch press'
+            );
+            touchPointer = await touchButton.evaluate(
+              (element) => (element as HTMLElement).dataset.touchPointerType
+            );
+            await touchSession.send('Input.dispatchTouchEvent', {
+              touchPoints: [],
+              type: 'touchEnd',
+            });
+            await waitForScale(
+              touchButton,
+              (scale) => scale > 0.995,
+              'Touch release'
+            );
+            await touchSession.detach();
+          } finally {
+            await touchContext?.close();
+          }
           if (touchPointer !== 'touch' || touchScale > 0.975) {
             throw new Error(
               `Touch press feedback was pointer=${touchPointer}, scale=${touchScale}`
             );
           }
 
-          const pointerPage = await page.context().newPage();
-          await pointerPage.goto(`${server.baseUrl}${route}`, {
-            waitUntil: 'load',
-          });
-          await pointerPage.waitForLoadState('networkidle');
-          const pointerButton = pointerPage
-            .locator(captureSelector(example))
-            .getByRole('button', { name: 'Button' });
-          await pointerButton.hover();
-          await pointerPage.mouse.down();
-          const pointerScale = await waitForScale(
-            pointerButton,
-            (scale) => scale < 0.975,
-            'Pointer press'
-          );
-          await pointerPage.mouse.up();
-          await waitForScale(
-            pointerButton,
-            (scale) => scale > 0.995,
-            'Pointer release'
-          );
+          let pointerScale = 0;
+          let reversedScale = 0;
+          let pointerPage: Page | undefined;
+          try {
+            pointerPage = await page.context().newPage();
+            await pointerPage.goto(`${activeServer.baseUrl}${route}`, {
+              waitUntil: 'load',
+            });
+            await pointerPage.waitForLoadState('networkidle');
+            const pointerButton = pointerPage
+              .locator(captureSelector(example))
+              .getByRole('button', { name: 'Button' });
+            await pointerButton.hover();
+            await pointerPage.mouse.down();
+            pointerScale = await waitForScale(
+              pointerButton,
+              (scale) => scale < 0.975,
+              'Pointer press'
+            );
+            await pointerPage.mouse.up();
+            await waitForScale(
+              pointerButton,
+              (scale) => scale > 0.995,
+              'Pointer release'
+            );
 
-          await pointerPage.mouse.down();
-          await waitForScale(
-            pointerButton,
-            (scale) => scale < 0.997,
-            'Pointer mid-press'
-          );
-          await pointerPage.mouse.up();
-          const reversedScale = await pointerButton.evaluate(scaleOf);
-          await waitForScale(
-            pointerButton,
-            (scale) => scale > 0.995,
-            'Pointer reversal'
-          );
-          await pointerPage.close();
+            await pointerPage.mouse.down();
+            await waitForScale(
+              pointerButton,
+              (scale) => scale < 0.997,
+              'Pointer mid-press'
+            );
+            await pointerPage.mouse.up();
+            reversedScale = await pointerButton.evaluate(scaleOf);
+            await waitForScale(
+              pointerButton,
+              (scale) => scale > 0.995,
+              'Pointer reversal'
+            );
+          } finally {
+            await pointerPage?.close();
+          }
           if (pointerScale > 0.975 || reversedScale >= 1) {
             throw new Error(
               `Button press was pointer=${pointerScale}, reversed=${reversedScale}`
             );
           }
 
-          const keyboardPage = await page.context().newPage();
-          await keyboardPage.goto(`${server.baseUrl}${route}`, {
-            waitUntil: 'load',
-          });
-          await keyboardPage.waitForLoadState('networkidle');
-          const keyboardButton = keyboardPage
-            .locator(captureSelector(example))
-            .getByRole('button', { name: 'Button' });
-          await keyboardPage.waitForTimeout(200);
-          const pressWithKeyboard = async (key: string) => {
-            await keyboardButton.evaluate((element) =>
-              (element as HTMLElement).blur()
-            );
-            await keyboardButton.focus();
-            await keyboardPage.keyboard.down(key);
-            try {
-              return await waitForScale(
-                keyboardButton,
-                (scale) => scale < 0.975,
-                `Keyboard press (${key})`,
-                1500
+          const keyboardScales: number[] = [];
+          let keyboardScale: number | undefined;
+          let spaceScale: number | undefined;
+          let keyboardPage: Page | undefined;
+          try {
+            keyboardPage = await page.context().newPage();
+            const activeKeyboardPage = keyboardPage;
+            await keyboardPage.goto(`${activeServer.baseUrl}${route}`, {
+              waitUntil: 'load',
+            });
+            await keyboardPage.waitForLoadState('networkidle');
+            const keyboardButton = keyboardPage
+              .locator(captureSelector(example))
+              .getByRole('button', { name: 'Button' });
+            await keyboardPage.waitForTimeout(200);
+            const pressWithKeyboard = async (key: string) => {
+              await keyboardButton.evaluate((element) =>
+                (element as HTMLElement).blur()
               );
-            } finally {
-              await keyboardPage.keyboard.up(key);
-            }
-          };
-          const pressUntilScaled = async (key: string): Promise<number> => {
-            try {
-              return await pressWithKeyboard(key);
-            } catch {
-              // A cold dev server can hydrate after `load`, so retry the press
-              // once the page has certainly attached its focus listeners.
+              await keyboardButton.focus();
+              await activeKeyboardPage.keyboard.down(key);
+              try {
+                return await waitForScale(
+                  keyboardButton,
+                  (scale) => scale < 0.975,
+                  `Keyboard press (${key})`,
+                  1500
+                );
+              } finally {
+                await activeKeyboardPage.keyboard.up(key);
+              }
+            };
+            const pressUntilScaled = async (key: string): Promise<number> => {
               try {
                 return await pressWithKeyboard(key);
-              } catch (retryError) {
-                const state = await keyboardButton.evaluate((element) => ({
-                  active: document.activeElement === element,
-                  focused: document.hasFocus(),
-                  reduced: matchMedia('(prefers-reduced-motion: reduce)')
-                    .matches,
-                  transform: getComputedStyle(element).transform,
-                }));
-                throw new Error(
-                  `Keyboard press (${key}) never scaled: ${JSON.stringify(state)}`,
-                  { cause: retryError }
-                );
+              } catch {
+                // A cold dev server can hydrate after `load`, so retry the press
+                // once the page has certainly attached its focus listeners.
+                try {
+                  return await pressWithKeyboard(key);
+                } catch (retryError) {
+                  const state = await keyboardButton.evaluate((element) => ({
+                    active: document.activeElement === element,
+                    focused: document.hasFocus(),
+                    reduced: matchMedia('(prefers-reduced-motion: reduce)')
+                      .matches,
+                    transform: getComputedStyle(element).transform,
+                  }));
+                  throw new Error(
+                    `Keyboard press (${key}) never scaled: ${JSON.stringify(state)}`,
+                    { cause: retryError }
+                  );
+                }
               }
+            };
+            for (const key of ['Enter', ' ']) {
+              // biome-ignore lint/performance/noAwaitInLoops: presses run one at a time so each sampled scale is attributable
+              keyboardScales.push(await pressUntilScaled(key));
+              await waitForScale(
+                keyboardButton,
+                (scale) => scale > 0.995,
+                `Keyboard release (${key})`
+              );
             }
-          };
-          const keyboardScales: number[] = [];
-          for (const key of ['Enter', ' ']) {
-            // biome-ignore lint/performance/noAwaitInLoops: presses run one at a time so each sampled scale is attributable
-            keyboardScales.push(await pressUntilScaled(key));
-            await waitForScale(
-              keyboardButton,
-              (scale) => scale > 0.995,
-              `Keyboard release (${key})`
-            );
+            [keyboardScale, spaceScale] = keyboardScales;
+            if (keyboardScale === undefined || spaceScale === undefined) {
+              throw new Error('Keyboard press did not report a scale');
+            }
+            if (spaceScale > 0.975) {
+              throw new Error(`Space press scale was ${spaceScale}`);
+            }
+          } finally {
+            await keyboardPage?.close();
           }
-          const [keyboardScale, spaceScale] = keyboardScales;
-          if (keyboardScale === undefined || spaceScale === undefined) {
-            throw new Error('Keyboard press did not report a scale');
-          }
-          if (spaceScale > 0.975) {
-            throw new Error(`Space press scale was ${spaceScale}`);
-          }
-          await keyboardPage.close();
 
           for (const name of ['Disabled', 'Loading', 'Popup trigger']) {
             const stationary = preview.getByRole('button', { name });
@@ -1540,28 +1729,31 @@ const main = async () => {
             }
           }
 
-          const { page: reducedMotion } = await openReducedMotionPage(
-            route,
-            scheme
-          );
-          const honorsReducedMotion = await reducedMotion.evaluate(
-            () => matchMedia('(prefers-reduced-motion: reduce)').matches
-          );
-          if (!honorsReducedMotion) {
-            throw new Error('Browser did not enable reduced motion');
+          let reducedTransform = 0;
+          let reducedInline = '';
+          const { context: reducedContext, page: reducedMotion } =
+            await openReducedMotionPage(route, scheme);
+          try {
+            const honorsReducedMotion = await reducedMotion.evaluate(
+              () => matchMedia('(prefers-reduced-motion: reduce)').matches
+            );
+            if (!honorsReducedMotion) {
+              throw new Error('Browser did not enable reduced motion');
+            }
+            const reducedButton = reducedMotion
+              .locator(captureSelector(example))
+              .getByRole('button', { name: 'Button' });
+            await reducedButton.hover();
+            await reducedMotion.mouse.down();
+            await reducedMotion.waitForTimeout(80);
+            reducedTransform = await reducedButton.evaluate(scaleOf);
+            reducedInline = await reducedButton.evaluate(
+              (element) => (element as HTMLElement).style.transform
+            );
+            await reducedMotion.mouse.up();
+          } finally {
+            await reducedContext.close();
           }
-          const reducedButton = reducedMotion
-            .locator(captureSelector(example))
-            .getByRole('button', { name: 'Button' });
-          await reducedButton.hover();
-          await reducedMotion.mouse.down();
-          await reducedMotion.waitForTimeout(80);
-          const reducedTransform = await reducedButton.evaluate(scaleOf);
-          const reducedInline = await reducedButton.evaluate(
-            (element) => (element as HTMLElement).style.transform
-          );
-          await reducedMotion.mouse.up();
-          await reducedMotion.context().close();
           if (
             reducedTransform !== 1 ||
             (reducedInline !== '' && reducedInline !== 'none')
@@ -1609,6 +1801,10 @@ const main = async () => {
 
           await page.waitForTimeout(500);
           const popup = page.locator(popupSelector).first();
+          heroOverlayExample = example;
+          heroPopupSelector = popupSelector;
+          heroTrigger = trigger;
+          heroOpenAction = openAction;
           const entranceSamples: number[] = keptMountedOverlay
             ? await sampleOpacityWhile(popup, () =>
                 openOverlayWhenReady(page, trigger, popup, openAction)
@@ -2140,141 +2336,148 @@ const main = async () => {
             }
           }
 
-          const { page: reducedPage } = await openReducedMotionPage(
-            route,
-            scheme
-          );
-          const reducedPreview = reducedPage.locator(captureSelector(example));
-          const reducedTrigger = reducedPreview
-            .locator(`[data-slot="${triggerSlot}"]`)
-            .first();
-          if (mobileViewport) {
-            await reducedPage.setViewportSize({ height: 844, width: 390 });
-          }
-          await reducedTrigger.scrollIntoViewIfNeeded();
-          await reducedPage.waitForTimeout(500);
-          await reducedPage.evaluate((selector) => {
-            document.documentElement.dataset.reducedMotionTransitions = '[]';
-            document.addEventListener('transitionrun', (event) => {
-              if (
-                !(
-                  event.target instanceof Element &&
-                  event.target.matches(selector)
-                )
-              ) {
-                return;
-              }
-              const properties = JSON.parse(
-                document.documentElement.dataset.reducedMotionTransitions ??
-                  '[]'
-              ) as string[];
-              properties.push((event as TransitionEvent).propertyName);
-              document.documentElement.dataset.reducedMotionTransitions =
-                JSON.stringify(properties);
-            });
-          }, `[data-slot="${popupSlot}"]`);
-          const reducedPopup = reducedPage
-            .locator(`[data-slot="${popupSlot}"]`)
-            .first();
-          await openOverlayWhenReady(
-            reducedPage,
-            reducedTrigger,
-            reducedPopup,
-            openAction
-          );
-          if (engine === 'motion' && focusPopup) {
-            await reducedPage.waitForFunction(
-              (selector) =>
-                document
-                  .querySelector(selector)
-                  ?.contains(document.activeElement) ?? false,
-              `[data-slot="${popupSlot}"]`,
-              { timeout: 5000 }
+          const { context: reducedContext, page: reducedPage } =
+            await openReducedMotionPage(route, scheme);
+          try {
+            const reducedPreview = reducedPage.locator(
+              captureSelector(example)
             );
-          }
-          const reducedTransition = await reducedPopup.evaluate((element) => {
-            const style = getComputedStyle(element);
-            return {
-              properties: style.transitionProperty,
-              scale: style.scale,
-              transform: style.transform,
-              translate: style.translate,
-            };
-          });
-          const activeTransitionProperties = await reducedPage
-            .locator('html')
-            .getAttribute('data-reduced-motion-transitions');
-          const transitionedProperties = JSON.parse(
-            activeTransitionProperties ?? '[]'
-          ) as string[];
-          if (
-            reducedTransition.scale !== 'none' &&
-            reducedTransition.scale !== '1'
-          ) {
-            throw new Error(`${example} retained scaling with reduced motion`);
-          }
-          if (
-            engine === 'motion' &&
-            !isIdentityTransform(reducedTransition.transform)
-          ) {
-            throw new Error(
-              `${example} retained transform travel with reduced motion (${reducedTransition.transform}, scale ${reducedTransition.scale}, translate ${reducedTransition.translate})`
-            );
-          }
-          const translateDistance =
-            reducedTransition.translate === 'none'
-              ? 0
-              : Math.max(
-                  ...reducedTransition.translate
-                    .split(' ')
-                    .map((value) => Math.abs(Number.parseFloat(value)))
-                );
-          if (translateDistance > 0.5) {
-            throw new Error(
-              `${example} retained popup travel with reduced motion (${reducedTransition.translate})`
-            );
-          }
-          if (
-            reducedTransition.properties
-              .split(',')
-              .some((property) =>
-                ['scale', 'translate', 'transform'].includes(property.trim())
-              ) ||
-            transitionedProperties.some((property) =>
-              ['scale', 'translate', 'transform'].includes(property)
-            )
-          ) {
-            throw new Error(
-              `${example} retained a travel transition with reduced motion`
-            );
-          }
-
-          if (keptMountedOverlay) {
-            await waitForOpacity(
-              reducedPage,
-              popupSelector,
-              1,
-              `${example} reduced-motion popup`
-            );
-            if ((await reducedPopup.evaluate(scaleOf)) !== 1) {
-              throw new Error(`${example} scaled with reduced motion enabled`);
+            const reducedTrigger = reducedPreview
+              .locator(`[data-slot="${triggerSlot}"]`)
+              .first();
+            if (mobileViewport) {
+              await reducedPage.setViewportSize({ height: 844, width: 390 });
             }
-            await reducedPage.keyboard.press('Escape');
-            await reducedPage.waitForFunction(
-              (selector) =>
-                !document.querySelector(selector)?.hasAttribute('data-open'),
-              popupSelector,
-              { timeout: 5000 }
+            await reducedTrigger.scrollIntoViewIfNeeded();
+            await reducedPage.waitForTimeout(500);
+            await reducedPage.evaluate((selector) => {
+              document.documentElement.dataset.reducedMotionTransitions = '[]';
+              document.addEventListener('transitionrun', (event) => {
+                if (
+                  !(
+                    event.target instanceof Element &&
+                    event.target.matches(selector)
+                  )
+                ) {
+                  return;
+                }
+                const properties = JSON.parse(
+                  document.documentElement.dataset.reducedMotionTransitions ??
+                    '[]'
+                ) as string[];
+                properties.push((event as TransitionEvent).propertyName);
+                document.documentElement.dataset.reducedMotionTransitions =
+                  JSON.stringify(properties);
+              });
+            }, `[data-slot="${popupSlot}"]`);
+            const reducedPopup = reducedPage
+              .locator(`[data-slot="${popupSlot}"]`)
+              .first();
+            await openOverlayWhenReady(
+              reducedPage,
+              reducedTrigger,
+              reducedPopup,
+              openAction
             );
-            if (
-              !(await reducedPopup.evaluate((element) => element.isConnected))
-            ) {
-              throw new Error(
-                `${example} unmounted its popup with reduced motion`
+            if (engine === 'motion' && focusPopup) {
+              await reducedPage.waitForFunction(
+                (selector) =>
+                  document
+                    .querySelector(selector)
+                    ?.contains(document.activeElement) ?? false,
+                `[data-slot="${popupSlot}"]`,
+                { timeout: 5000 }
               );
             }
+            const reducedTransition = await reducedPopup.evaluate((element) => {
+              const style = getComputedStyle(element);
+              return {
+                properties: style.transitionProperty,
+                scale: style.scale,
+                transform: style.transform,
+                translate: style.translate,
+              };
+            });
+            const activeTransitionProperties = await reducedPage
+              .locator('html')
+              .getAttribute('data-reduced-motion-transitions');
+            const transitionedProperties = JSON.parse(
+              activeTransitionProperties ?? '[]'
+            ) as string[];
+            if (
+              reducedTransition.scale !== 'none' &&
+              reducedTransition.scale !== '1'
+            ) {
+              throw new Error(
+                `${example} retained scaling with reduced motion`
+              );
+            }
+            if (
+              engine === 'motion' &&
+              !isIdentityTransform(reducedTransition.transform)
+            ) {
+              throw new Error(
+                `${example} retained transform travel with reduced motion (${reducedTransition.transform}, scale ${reducedTransition.scale}, translate ${reducedTransition.translate})`
+              );
+            }
+            const translateDistance =
+              reducedTransition.translate === 'none'
+                ? 0
+                : Math.max(
+                    ...reducedTransition.translate
+                      .split(' ')
+                      .map((value) => Math.abs(Number.parseFloat(value)))
+                  );
+            if (translateDistance > 0.5) {
+              throw new Error(
+                `${example} retained popup travel with reduced motion (${reducedTransition.translate})`
+              );
+            }
+            if (
+              reducedTransition.properties
+                .split(',')
+                .some((property) =>
+                  ['scale', 'translate', 'transform'].includes(property.trim())
+                ) ||
+              transitionedProperties.some((property) =>
+                ['scale', 'translate', 'transform'].includes(property)
+              )
+            ) {
+              throw new Error(
+                `${example} retained a travel transition with reduced motion`
+              );
+            }
+
+            if (keptMountedOverlay) {
+              await waitForOpacity(
+                reducedPage,
+                popupSelector,
+                1,
+                `${example} reduced-motion popup`
+              );
+              if ((await reducedPopup.evaluate(scaleOf)) !== 1) {
+                throw new Error(
+                  `${example} scaled with reduced motion enabled`
+                );
+              }
+              await reducedPage.keyboard.press('Escape');
+              await reducedPage.waitForFunction(
+                (selector) =>
+                  !document.querySelector(selector)?.hasAttribute('data-open'),
+                popupSelector,
+                { timeout: 5000 }
+              );
+              if (
+                !(await reducedPopup.evaluate((element) => element.isConnected))
+              ) {
+                throw new Error(
+                  `${example} unmounted its popup with reduced motion`
+                );
+              }
+            }
+          } finally {
+            await reducedContext.close();
           }
-          await reducedPage.close();
 
           if (example === 'dialog') {
             await trigger.click();
@@ -2401,81 +2604,85 @@ const main = async () => {
 
           if (example === 'sheet' && engine === 'motion') {
             const popupSelector = `[data-slot="${popupSlot}"]`;
-            const mobile = await page.context().newPage();
-            await mobile.setViewportSize({ height: 844, width: 390 });
-            await mobile.goto(`${server.baseUrl}${route}`, {
-              waitUntil: 'load',
-            });
-            await mobile.waitForLoadState('networkidle');
-            await mobile.waitForTimeout(500);
-            const travelFrom = async (triggerIndex: number) => {
-              const travel = await mobile.evaluate(
-                async ({ index, selector }) => {
-                  const triggers = document.querySelectorAll<HTMLElement>(
-                    '[data-slot="sheet-trigger"]'
-                  );
-                  triggers[index]?.click();
+            let mobile: Page | undefined;
+            try {
+              mobile = await page.context().newPage();
+              const activeMobile = mobile;
+              await mobile.setViewportSize({ height: 844, width: 390 });
+              await mobile.goto(`${activeServer.baseUrl}${route}`, {
+                waitUntil: 'load',
+              });
+              await mobile.waitForLoadState('networkidle');
+              await mobile.waitForTimeout(500);
+              const travelFrom = async (triggerIndex: number) => {
+                const travel = await activeMobile.evaluate(
+                  async ({ index, selector }) => {
+                    const triggers = document.querySelectorAll<HTMLElement>(
+                      '[data-slot="sheet-trigger"]'
+                    );
+                    triggers[index]?.click();
 
-                  return await new Promise<{ x: number; y: number } | null>(
-                    (resolve) => {
-                      const deadline = performance.now() + 3000;
-                      const sample = () => {
-                        const element = document.querySelector(selector);
-                        const matrix = element
-                          ? getComputedStyle(element)
-                              .transform.match(/^matrix\(([^)]+)\)$/)?.[1]
-                              ?.split(',')
-                          : undefined;
-                        const x = Number(matrix?.[4] ?? 0);
-                        const y = Number(matrix?.[5] ?? 0);
+                    return await new Promise<{ x: number; y: number } | null>(
+                      (resolve) => {
+                        const deadline = performance.now() + 3000;
+                        const sample = () => {
+                          const element = document.querySelector(selector);
+                          const matrix = element
+                            ? getComputedStyle(element)
+                                .transform.match(/^matrix\(([^)]+)\)$/)?.[1]
+                                ?.split(',')
+                            : undefined;
+                          const x = Number(matrix?.[4] ?? 0);
+                          const y = Number(matrix?.[5] ?? 0);
 
-                        if (Math.abs(x) > 0.5 || Math.abs(y) > 0.5) {
-                          resolve({ x, y });
-                          return;
-                        }
+                          if (Math.abs(x) > 0.5 || Math.abs(y) > 0.5) {
+                            resolve({ x, y });
+                            return;
+                          }
 
-                        if (performance.now() > deadline) {
-                          resolve(null);
-                          return;
-                        }
+                          if (performance.now() > deadline) {
+                            resolve(null);
+                            return;
+                          }
+
+                          requestAnimationFrame(sample);
+                        };
 
                         requestAnimationFrame(sample);
-                      };
-
-                      requestAnimationFrame(sample);
-                    }
-                  );
-                },
-                { index: triggerIndex, selector: popupSelector }
-              );
-              await mobile.keyboard.press('Escape');
-              await mobile.waitForFunction(
-                (selector) => document.querySelector(selector) === null,
-                popupSelector,
-                { timeout: 5000 }
-              );
-              return travel;
-            };
-            const edges = [
-              { axis: 'x' as const, direction: 1, name: 'right' },
-              { axis: 'x' as const, direction: -1, name: 'left' },
-              { axis: 'y' as const, direction: -1, name: 'top' },
-              { axis: 'y' as const, direction: 1, name: 'bottom' },
-            ];
-
-            for (const [index, edge] of edges.entries()) {
-              // biome-ignore lint/performance/noAwaitInLoops: one Sheet edge is measured per iteration so each travel reading is attributable
-              const travel = await travelFrom(index);
-              const distance = (travel?.[edge.axis] ?? 0) * edge.direction;
-
-              if (distance <= 0) {
-                throw new Error(
-                  `sheet did not travel from its ${edge.name} edge on a small screen (${JSON.stringify(travel)})`
+                      }
+                    );
+                  },
+                  { index: triggerIndex, selector: popupSelector }
                 );
-              }
-            }
+                await activeMobile.keyboard.press('Escape');
+                await activeMobile.waitForFunction(
+                  (selector) => document.querySelector(selector) === null,
+                  popupSelector,
+                  { timeout: 5000 }
+                );
+                return travel;
+              };
+              const edges = [
+                { axis: 'x' as const, direction: 1, name: 'right' },
+                { axis: 'x' as const, direction: -1, name: 'left' },
+                { axis: 'y' as const, direction: -1, name: 'top' },
+                { axis: 'y' as const, direction: 1, name: 'bottom' },
+              ];
 
-            await mobile.close();
+              for (const [index, edge] of edges.entries()) {
+                // biome-ignore lint/performance/noAwaitInLoops: one Sheet edge is measured per iteration so each travel reading is attributable
+                const travel = await travelFrom(index);
+                const distance = (travel?.[edge.axis] ?? 0) * edge.direction;
+
+                if (distance <= 0) {
+                  throw new Error(
+                    `sheet did not travel from its ${edge.name} edge on a small screen (${JSON.stringify(travel)})`
+                  );
+                }
+              }
+            } finally {
+              await mobile?.close();
+            }
           }
 
           if (example === 'command' && engine === 'motion') {
@@ -2644,23 +2851,31 @@ const main = async () => {
             throw new Error(`Checkbox mark did not settle: ${settled}`);
           }
 
-          const { page: reduced } = await openReducedMotionPage(route, scheme);
-          const reducedPreview = reduced.locator(captureSelector(example));
-          const reducedControl = reducedPreview.getByRole('checkbox');
-          const reducedBefore = await reducedControl.evaluate(selectionState);
-          await reducedPreview.getByText('Enable notifications').click();
-          await reduced.waitForTimeout(100);
-          if (
-            (await reducedControl.evaluate(selectionState)) === reducedBefore
-          ) {
-            throw new Error(`${example} lost its state with reduced motion`);
+          let reducedSettle = {
+            checked: null as string | null,
+            samples: [] as number[],
+          };
+          const { context: reducedContext, page: reduced } =
+            await openReducedMotionPage(route, scheme);
+          try {
+            const reducedPreview = reduced.locator(captureSelector(example));
+            const reducedControl = reducedPreview.getByRole('checkbox');
+            const reducedBefore = await reducedControl.evaluate(selectionState);
+            await reducedPreview.getByText('Enable notifications').click();
+            await reduced.waitForTimeout(100);
+            if (
+              (await reducedControl.evaluate(selectionState)) === reducedBefore
+            ) {
+              throw new Error(`${example} lost its state with reduced motion`);
+            }
+            reducedSettle = await toggleAndSample(
+              reducedPreview,
+              '[data-slot="checkbox-indicator"]',
+              'scale'
+            );
+          } finally {
+            await reducedContext.close();
           }
-          const reducedSettle = await toggleAndSample(
-            reducedPreview,
-            '[data-slot="checkbox-indicator"]',
-            'scale'
-          );
-          await reduced.close();
           if (reducedSettle.checked !== 'true') {
             throw new Error('Checkbox lost its state with reduced motion');
           }
@@ -2736,104 +2951,118 @@ const main = async () => {
             throw new Error(`Switch pointer squash was ${pointerSquash}`);
           }
 
-          const keyboardPage = await page.context().newPage();
-          await keyboardPage.goto(`${server.baseUrl}${route}`, {
-            waitUntil: 'load',
-          });
-          await keyboardPage.waitForLoadState('networkidle');
-          const keyboardControl = keyboardPage
-            .locator(captureSelector(example))
-            .getByRole('switch');
-          const keyboardThumb = keyboardPage
-            .locator(captureSelector(example))
-            .locator('[data-slot="switch-thumb"]');
-          const focusControl = async () => {
-            await keyboardControl.evaluate((element) =>
-              (element as HTMLElement).blur()
-            );
-            await keyboardControl.focus();
-            await keyboardPage.waitForTimeout(100);
-          };
-          const pressWithKeyboard = async (key: string) => {
-            await focusControl();
-            await keyboardPage.keyboard.down(key);
-            try {
-              return await waitForScale(
-                keyboardThumb,
-                (scale) => scale > 1.05,
-                `Switch keyboard squash (${key})`,
-                1500
+          const keyboardSquashes: number[] = [];
+          let keyboardPage: Page | undefined;
+          try {
+            keyboardPage = await page.context().newPage();
+            const activeKeyboardPage = keyboardPage;
+            await keyboardPage.goto(`${activeServer.baseUrl}${route}`, {
+              waitUntil: 'load',
+            });
+            await keyboardPage.waitForLoadState('networkidle');
+            const keyboardControl = keyboardPage
+              .locator(captureSelector(example))
+              .getByRole('switch');
+            const keyboardThumb = keyboardPage
+              .locator(captureSelector(example))
+              .locator('[data-slot="switch-thumb"]');
+            const focusControl = async () => {
+              await keyboardControl.evaluate((element) =>
+                (element as HTMLElement).blur()
               );
-            } finally {
-              await keyboardPage.keyboard.up(key);
-            }
-          };
-          const pressUntilSquashed = async (key: string): Promise<number> => {
-            try {
-              return await pressWithKeyboard(key);
-            } catch {
-              // A cold dev server can hydrate after `load`, so retry once the
-              // page has certainly attached its focus listeners.
+              await keyboardControl.focus();
+              await activeKeyboardPage.waitForTimeout(100);
+            };
+            const pressWithKeyboard = async (key: string) => {
+              await focusControl();
+              await activeKeyboardPage.keyboard.down(key);
+              try {
+                return await waitForScale(
+                  keyboardThumb,
+                  (scale) => scale > 1.05,
+                  `Switch keyboard squash (${key})`,
+                  1500
+                );
+              } finally {
+                await activeKeyboardPage.keyboard.up(key);
+              }
+            };
+            const pressUntilSquashed = async (key: string): Promise<number> => {
               try {
                 return await pressWithKeyboard(key);
-              } catch (retryError) {
-                const state = await keyboardControl.evaluate((element) => ({
-                  active: document.activeElement === element,
-                  focused: document.hasFocus(),
-                  reduced: matchMedia('(prefers-reduced-motion: reduce)')
-                    .matches,
-                  transform: getComputedStyle(
-                    element.querySelector('[data-slot="switch-thumb"]') ??
-                      element
-                  ).transform,
-                }));
-                throw new Error(
-                  `Switch keyboard squash (${key}) never ran: ${JSON.stringify(state)}`,
-                  { cause: retryError }
-                );
+              } catch {
+                // A cold dev server can hydrate after `load`, so retry once the
+                // page has certainly attached its focus listeners.
+                try {
+                  return await pressWithKeyboard(key);
+                } catch (retryError) {
+                  const state = await keyboardControl.evaluate((element) => ({
+                    active: document.activeElement === element,
+                    focused: document.hasFocus(),
+                    reduced: matchMedia('(prefers-reduced-motion: reduce)')
+                      .matches,
+                    transform: getComputedStyle(
+                      element.querySelector('[data-slot="switch-thumb"]') ??
+                        element
+                    ).transform,
+                  }));
+                  throw new Error(
+                    `Switch keyboard squash (${key}) never ran: ${JSON.stringify(state)}`,
+                    { cause: retryError }
+                  );
+                }
               }
+            };
+            for (const key of ['Enter', ' ']) {
+              // biome-ignore lint/performance/noAwaitInLoops: presses run one at a time so each sampled scale is attributable
+              keyboardSquashes.push(await pressUntilSquashed(key));
+              await waitForScale(
+                keyboardThumb,
+                (scale) => scale < 1.005,
+                `Switch keyboard release (${key})`
+              );
             }
-          };
-          const keyboardSquashes: number[] = [];
-          for (const key of ['Enter', ' ']) {
-            // biome-ignore lint/performance/noAwaitInLoops: presses run one at a time so each sampled scale is attributable
-            keyboardSquashes.push(await pressUntilSquashed(key));
-            await waitForScale(
-              keyboardThumb,
-              (scale) => scale < 1.005,
-              `Switch keyboard release (${key})`
-            );
+          } finally {
+            await keyboardPage?.close();
           }
-          await keyboardPage.close();
           if (keyboardSquashes.some((squash) => squash <= 1.05)) {
             throw new Error(
               `Switch keyboard squash was ${keyboardSquashes.join(', ')}`
             );
           }
 
-          const reduced = await page.context().newPage();
-          await reduced.emulateMedia({ reducedMotion: 'reduce' });
-          await reduced.goto(`${server.baseUrl}${route}`, {
-            waitUntil: 'load',
-          });
-          await reduced.waitForLoadState('networkidle');
-          const reducedPreview = reduced.locator(captureSelector(example));
-          const reducedThumb = reducedPreview.locator(
-            '[data-slot="switch-thumb"]'
-          );
-          const reducedBox = await reducedThumb.boundingBox();
-          if (!reducedBox) {
-            throw new Error('Reduced-motion Switch thumb is not visible');
+          let reducedToggle = {
+            checked: null as string | null,
+            samples: [] as number[],
+          };
+          let reduced: Page | undefined;
+          let reducedTravel = 0;
+          try {
+            reduced = await page.context().newPage();
+            await reduced.emulateMedia({ reducedMotion: 'reduce' });
+            await reduced.goto(`${activeServer.baseUrl}${route}`, {
+              waitUntil: 'load',
+            });
+            await reduced.waitForLoadState('networkidle');
+            const reducedPreview = reduced.locator(captureSelector(example));
+            const reducedThumb = reducedPreview.locator(
+              '[data-slot="switch-thumb"]'
+            );
+            const reducedBox = await reducedThumb.boundingBox();
+            if (!reducedBox) {
+              throw new Error('Reduced-motion Switch thumb is not visible');
+            }
+            reducedTravel = reducedBox.width - 4;
+            await reducedPreview.getByRole('switch').click();
+            await reduced.waitForTimeout(100);
+            reducedToggle = await toggleAndSample(
+              reducedPreview,
+              '[data-slot="switch-thumb"]',
+              'translateX'
+            );
+          } finally {
+            await reduced?.close();
           }
-          const reducedTravel = reducedBox.width - 4;
-          await reducedPreview.getByRole('switch').click();
-          await reduced.waitForTimeout(100);
-          const reducedToggle = await toggleAndSample(
-            reducedPreview,
-            '[data-slot="switch-thumb"]',
-            'translateX'
-          );
-          await reduced.close();
           if (reducedToggle.checked !== 'true') {
             throw new Error('Switch lost its state with reduced motion');
           }
@@ -2854,23 +3083,39 @@ const main = async () => {
             );
           }
 
-          const rtl = await page.context().newPage();
-          await rtl.goto(`${server.baseUrl}${route}`, { waitUntil: 'load' });
-          await rtl.waitForLoadState('networkidle');
-          await rtl.evaluate(() => {
-            document.documentElement.dir = 'rtl';
-          });
-          const rtlPreview = rtl.locator(captureSelector(example));
-          const rtlThumb = rtlPreview.locator('[data-slot="switch-thumb"]');
-          await rtlPreview.getByRole('switch').click();
-          await rtl.waitForTimeout(100);
-          const rtlToggle = await toggleAndSample(
-            rtlPreview,
-            '[data-slot="switch-thumb"]',
-            'translateX'
-          );
-          const rtlBox = await rtlThumb.boundingBox();
-          await rtl.close();
+          let rtlToggle = {
+            checked: null as string | null,
+            samples: [] as number[],
+          };
+          let rtlBox: {
+            height: number;
+            width: number;
+            x: number;
+            y: number;
+          } | null = null;
+          let rtl: Page | undefined;
+          try {
+            rtl = await page.context().newPage();
+            await rtl.goto(`${activeServer.baseUrl}${route}`, {
+              waitUntil: 'load',
+            });
+            await rtl.waitForLoadState('networkidle');
+            await rtl.evaluate(() => {
+              document.documentElement.dir = 'rtl';
+            });
+            const rtlPreview = rtl.locator(captureSelector(example));
+            const rtlThumb = rtlPreview.locator('[data-slot="switch-thumb"]');
+            await rtlPreview.getByRole('switch').click();
+            await rtl.waitForTimeout(100);
+            rtlToggle = await toggleAndSample(
+              rtlPreview,
+              '[data-slot="switch-thumb"]',
+              'translateX'
+            );
+            rtlBox = await rtlThumb.boundingBox();
+          } finally {
+            await rtl?.close();
+          }
           if (!rtlBox) {
             throw new Error('Right-to-left Switch thumb is not visible');
           }
@@ -2933,47 +3178,51 @@ const main = async () => {
               `${example} did not communicate its selected state: ${before} -> ${after}`
             );
           }
-          const reduced = await page.context().newPage();
-          await reduced.emulateMedia({ reducedMotion: 'reduce' });
-          await reduced.goto(`${server.baseUrl}${route}`, {
-            waitUntil: 'load',
-          });
-          await reduced.waitForLoadState('networkidle');
-          const reducedToggle = reduced
-            .locator(captureSelector(example))
-            .locator('[data-slot="toggle"]')
-            .first();
-          if (!(await reducedToggle.evaluate(hasNoTravel))) {
-            throw new Error(`${example} moved with reduced motion enabled`);
-          }
-          const reducedToggleBox = await reducedToggle.boundingBox();
-          if (!reducedToggleBox) {
-            throw new Error(
-              `${example} reduced-motion toggle has no visible bounds`
+          let reduced: Page | undefined;
+          try {
+            reduced = await page.context().newPage();
+            await reduced.emulateMedia({ reducedMotion: 'reduce' });
+            await reduced.goto(`${activeServer.baseUrl}${route}`, {
+              waitUntil: 'load',
+            });
+            await reduced.waitForLoadState('networkidle');
+            const reducedToggle = reduced
+              .locator(captureSelector(example))
+              .locator('[data-slot="toggle"]')
+              .first();
+            if (!(await reducedToggle.evaluate(hasNoTravel))) {
+              throw new Error(`${example} moved with reduced motion enabled`);
+            }
+            const reducedToggleBox = await reducedToggle.boundingBox();
+            if (!reducedToggleBox) {
+              throw new Error(
+                `${example} reduced-motion toggle has no visible bounds`
+              );
+            }
+            await reduced.mouse.move(
+              reducedToggleBox.x + reducedToggleBox.width / 2,
+              reducedToggleBox.y + reducedToggleBox.height / 2
             );
+            await reduced.mouse.down();
+            await reduced.waitForTimeout(80);
+            const reducedTogglePress = await reducedToggle.evaluate(scaleOf);
+            await reduced.mouse.up();
+            if (reducedTogglePress !== 1) {
+              throw new Error(
+                `${example} pressed with reduced motion: ${reducedTogglePress}`
+              );
+            }
+            const reducedBefore = await reducedToggle.evaluate(selectionState);
+            await reducedToggle.click();
+            await reduced.waitForTimeout(100);
+            if (
+              (await reducedToggle.evaluate(selectionState)) === reducedBefore
+            ) {
+              throw new Error(`${example} lost its state with reduced motion`);
+            }
+          } finally {
+            await reduced?.close();
           }
-          await reduced.mouse.move(
-            reducedToggleBox.x + reducedToggleBox.width / 2,
-            reducedToggleBox.y + reducedToggleBox.height / 2
-          );
-          await reduced.mouse.down();
-          await reduced.waitForTimeout(80);
-          const reducedTogglePress = await reducedToggle.evaluate(scaleOf);
-          await reduced.mouse.up();
-          if (reducedTogglePress !== 1) {
-            throw new Error(
-              `${example} pressed with reduced motion: ${reducedTogglePress}`
-            );
-          }
-          const reducedBefore = await reducedToggle.evaluate(selectionState);
-          await reducedToggle.click();
-          await reduced.waitForTimeout(100);
-          if (
-            (await reducedToggle.evaluate(selectionState)) === reducedBefore
-          ) {
-            throw new Error(`${example} lost its state with reduced motion`);
-          }
-          await reduced.close();
         }
 
         if (example === 'slider') {
@@ -3035,38 +3284,45 @@ const main = async () => {
             throw new Error(`Slider did not settle its scale: ${settledScale}`);
           }
 
-          const { page: reduced } = await openReducedMotionPage(route, scheme);
-          const reducedThumb = reduced
-            .locator(captureSelector(example))
-            .locator('[data-slot="slider-thumb"]')
-            .first();
-          const reducedThumbBox = await reducedThumb.boundingBox();
-          if (!reducedThumbBox) {
-            throw new Error('Reduced-motion Slider thumb is not visible');
+          let reducedMotion = { scale: '', transform: '' };
+          let reducedValue = 0;
+          let reducedValueBefore = 0;
+          const { context: reducedContext, page: reduced } =
+            await openReducedMotionPage(route, scheme);
+          try {
+            const reducedThumb = reduced
+              .locator(captureSelector(example))
+              .locator('[data-slot="slider-thumb"]')
+              .first();
+            const reducedThumbBox = await reducedThumb.boundingBox();
+            if (!reducedThumbBox) {
+              throw new Error('Reduced-motion Slider thumb is not visible');
+            }
+            const reducedInput = reducedThumb.locator('input');
+            reducedValueBefore = Number(
+              await reducedInput.getAttribute('aria-valuenow')
+            );
+            await reduced.mouse.move(
+              reducedThumbBox.x + reducedThumbBox.width / 2,
+              reducedThumbBox.y + reducedThumbBox.height / 2
+            );
+            await reduced.mouse.down();
+            await reduced.mouse.move(
+              reducedThumbBox.x + reducedThumbBox.width / 2 + 12,
+              reducedThumbBox.y + reducedThumbBox.height / 2
+            );
+            await reduced.waitForTimeout(80);
+            reducedMotion = await reducedThumb.evaluate((element) => {
+              const style = getComputedStyle(element);
+              return { scale: style.scale, transform: style.transform };
+            });
+            reducedValue = Number(
+              await reducedInput.getAttribute('aria-valuenow')
+            );
+            await reduced.mouse.up();
+          } finally {
+            await reducedContext.close();
           }
-          const reducedInput = reducedThumb.locator('input');
-          const reducedValueBefore = Number(
-            await reducedInput.getAttribute('aria-valuenow')
-          );
-          await reduced.mouse.move(
-            reducedThumbBox.x + reducedThumbBox.width / 2,
-            reducedThumbBox.y + reducedThumbBox.height / 2
-          );
-          await reduced.mouse.down();
-          await reduced.mouse.move(
-            reducedThumbBox.x + reducedThumbBox.width / 2 + 12,
-            reducedThumbBox.y + reducedThumbBox.height / 2
-          );
-          await reduced.waitForTimeout(80);
-          const reducedMotion = await reducedThumb.evaluate((element) => {
-            const style = getComputedStyle(element);
-            return { scale: style.scale, transform: style.transform };
-          });
-          const reducedValue = Number(
-            await reducedInput.getAttribute('aria-valuenow')
-          );
-          await reduced.mouse.up();
-          await reduced.close();
 
           if (reducedMotion.transform !== 'none') {
             throw new Error(
@@ -3116,53 +3372,57 @@ const main = async () => {
             );
           }
 
-          const { page: reduced } = await openReducedMotionPage(route, scheme);
-          const reducedRoot = reduced
-            .locator(captureSelector(example))
-            .locator(`[data-slot="${example}"]`)
-            .first();
-          const reducedIndicator = reduced
-            .locator(captureSelector(example))
-            .locator(`[data-slot="${example}-indicator"]`)
-            .first();
-          const reducedInitialValue = Number(
-            await reducedRoot.getAttribute('aria-valuenow')
-          );
-          const reducedInitialWidth = await reducedIndicator.evaluate(
-            (element) => element.getBoundingClientRect().width
-          );
-          await reduced
-            .locator(captureSelector(example))
-            .getByRole('button', { name: controlName })
-            .click();
-          await waitForValueIncrease(
-            reduced,
-            rootSelector,
-            reducedInitialValue
-          );
-          await waitForIndicatorWidthIncrease(
-            reduced,
-            indicatorSelector,
-            reducedInitialWidth
-          );
-          const reducedUpdatedValue = Number(
-            await reducedRoot.getAttribute('aria-valuenow')
-          );
-          const reducedUpdatedWidth = await reducedIndicator.evaluate(
-            (element) => element.getBoundingClientRect().width
-          );
-          if (
-            reducedUpdatedValue <= reducedInitialValue ||
-            reducedUpdatedWidth <= reducedInitialWidth
-          ) {
-            throw new Error(
-              `${example} lost its value update with reduced motion: ${reducedInitialValue} -> ${reducedUpdatedValue}`
+          const { context: reducedContext, page: reduced } =
+            await openReducedMotionPage(route, scheme);
+          try {
+            const reducedRoot = reduced
+              .locator(captureSelector(example))
+              .locator(`[data-slot="${example}"]`)
+              .first();
+            const reducedIndicator = reduced
+              .locator(captureSelector(example))
+              .locator(`[data-slot="${example}-indicator"]`)
+              .first();
+            const reducedInitialValue = Number(
+              await reducedRoot.getAttribute('aria-valuenow')
             );
+            const reducedInitialWidth = await reducedIndicator.evaluate(
+              (element) => element.getBoundingClientRect().width
+            );
+            await reduced
+              .locator(captureSelector(example))
+              .getByRole('button', { name: controlName })
+              .click();
+            await waitForValueIncrease(
+              reduced,
+              rootSelector,
+              reducedInitialValue
+            );
+            await waitForIndicatorWidthIncrease(
+              reduced,
+              indicatorSelector,
+              reducedInitialWidth
+            );
+            const reducedUpdatedValue = Number(
+              await reducedRoot.getAttribute('aria-valuenow')
+            );
+            const reducedUpdatedWidth = await reducedIndicator.evaluate(
+              (element) => element.getBoundingClientRect().width
+            );
+            if (
+              reducedUpdatedValue <= reducedInitialValue ||
+              reducedUpdatedWidth <= reducedInitialWidth
+            ) {
+              throw new Error(
+                `${example} lost its value update with reduced motion: ${reducedInitialValue} -> ${reducedUpdatedValue}`
+              );
+            }
+            if (!(await reducedIndicator.evaluate(hasNoTravel))) {
+              throw new Error(`${example} transitioned with reduced motion`);
+            }
+          } finally {
+            await reducedContext.close();
           }
-          if (!(await reducedIndicator.evaluate(hasNoTravel))) {
-            throw new Error(`${example} transitioned with reduced motion`);
-          }
-          await reduced.close();
         }
 
         if (example === 'sidebar') {
@@ -3172,29 +3432,33 @@ const main = async () => {
           if ((await sidebar.getAttribute('data-state')) !== 'collapsed') {
             throw new Error('Sidebar did not collapse after activation');
           }
-          const { page: reduced } = await openReducedMotionPage(route, scheme);
-          const reducedSidebar = reduced
-            .locator(captureSelector(example))
-            .locator('[data-slot="sidebar"]')
-            .first();
-          const reducedGap = reduced
-            .locator(captureSelector(example))
-            .locator('[data-slot="sidebar-gap"]');
-          if (!(await reducedGap.evaluate(hasNoTravel))) {
-            throw new Error('Sidebar moved with reduced motion enabled');
+          const { context: reducedContext, page: reduced } =
+            await openReducedMotionPage(route, scheme);
+          try {
+            const reducedSidebar = reduced
+              .locator(captureSelector(example))
+              .locator('[data-slot="sidebar"]')
+              .first();
+            const reducedGap = reduced
+              .locator(captureSelector(example))
+              .locator('[data-slot="sidebar-gap"]');
+            if (!(await reducedGap.evaluate(hasNoTravel))) {
+              throw new Error('Sidebar moved with reduced motion enabled');
+            }
+            await reduced
+              .locator(captureSelector(example))
+              .locator('[data-slot="sidebar-trigger"]')
+              .click();
+            if (
+              (await reducedSidebar.getAttribute('data-state')) !== 'collapsed'
+            ) {
+              throw new Error(
+                'Sidebar lost its collapse state with reduced motion'
+              );
+            }
+          } finally {
+            await reducedContext.close();
           }
-          await reduced
-            .locator(captureSelector(example))
-            .locator('[data-slot="sidebar-trigger"]')
-            .click();
-          if (
-            (await reducedSidebar.getAttribute('data-state')) !== 'collapsed'
-          ) {
-            throw new Error(
-              'Sidebar lost its collapse state with reduced motion'
-            );
-          }
-          await reduced.close();
         }
 
         if (example === 'toast') {
@@ -3228,29 +3492,272 @@ const main = async () => {
               `toast ran two timings (root ${timing.root}, content ${timing.content})`
             );
           }
-          const { page: reduced } = await openReducedMotionPage(route, scheme);
-          await reduced
-            .locator(captureSelector(example))
-            .getByRole('button', { name: 'Default Toast' })
-            .click();
-          const reducedToast = reduced.locator('[data-slot="toast"]').first();
-          await reducedToast.waitFor({ state: 'visible' });
-          const transitionProperties = await reducedToast.evaluate(
-            (element) => getComputedStyle(element).transitionProperty
-          );
-          if (transitionProperties.includes('transform')) {
-            throw new Error(
-              'Toast retained travel transitions with reduced motion'
+          const { context: reducedContext, page: reduced } =
+            await openReducedMotionPage(route, scheme);
+          try {
+            await reduced
+              .locator(captureSelector(example))
+              .getByRole('button', { name: 'Default Toast' })
+              .click();
+            const reducedToast = reduced.locator('[data-slot="toast"]').first();
+            await reducedToast.waitFor({ state: 'visible' });
+            const transitionProperties = await reducedToast.evaluate(
+              (element) => getComputedStyle(element).transitionProperty
             );
+            if (transitionProperties.includes('transform')) {
+              throw new Error(
+                'Toast retained travel transitions with reduced motion'
+              );
+            }
+          } finally {
+            await reducedContext.close();
           }
-          await reduced.close();
         }
 
-        await preview.screenshot({
+        if (heroOverlayExample) {
+          await preview.scrollIntoViewIfNeeded();
+          const heroPopup = page.locator(heroPopupSelector).first();
+          const heroTriggerLocator = heroTrigger;
+
+          if (!heroTriggerLocator) {
+            throw new Error(`${example} has no hero trigger`);
+          }
+
+          if (example === 'navigation-menu') {
+            await heroTriggerLocator.hover();
+            await heroPopup.waitFor({ state: 'visible', timeout: 5000 });
+          } else {
+            await openOverlayWhenReady(
+              page,
+              heroTriggerLocator,
+              heroPopup,
+              heroOpenAction
+            );
+          }
+
+          if (example === 'drawer') {
+            await heroPopup.waitFor({ state: 'visible' });
+            await page.waitForTimeout(300);
+            await page.waitForFunction(
+              (selector) => {
+                const element = document.querySelector(selector);
+                if (!(element instanceof HTMLElement)) {
+                  return false;
+                }
+
+                const rect = element.getBoundingClientRect();
+                return (
+                  rect.height > 20 &&
+                  rect.top >= 0 &&
+                  rect.bottom <= window.innerHeight
+                );
+              },
+              heroPopupSelector,
+              { timeout: 5000 }
+            );
+          } else if (isKeptMountedOverlay(heroOverlayExample)) {
+            await heroPopup.waitFor({ state: 'visible', timeout: 5000 });
+            await waitForOpacity(
+              page,
+              heroPopupSelector,
+              1,
+              `${example} hero popup`
+            );
+            await waitForScale(
+              heroPopup,
+              (scale) => scale > 0.999,
+              `${example} hero popup`
+            );
+          } else {
+            if (example === 'dropdown-menu') {
+              await page.keyboard.press('ArrowDown');
+            }
+            await waitForOpacity(
+              page,
+              heroPopupSelector,
+              1,
+              `${example} hero popup`
+            );
+          }
+
+          const popupBox = await heroPopup.boundingBox();
+
+          if (!popupBox || popupBox.width < 1 || popupBox.height < 1) {
+            throw new Error(`${example} hero popup has no visible box`);
+          }
+
+          const popupOnly = new Set([
+            'alert-dialog',
+            'command',
+            'dialog',
+            'drawer',
+            'sheet',
+          ]).has(example);
+
+          if (popupOnly) {
+            heroClip = popupBox;
+          } else {
+            const previewBox = await preview.boundingBox();
+
+            if (!previewBox) {
+              throw new Error(`${example} preview has no visible box`);
+            }
+
+            heroClip = unionClipBox(previewBox, popupBox);
+          }
+        } else if (example === 'accordion' || example === 'collapsible') {
+          const panelSlot =
+            example === 'accordion' ? 'accordion-panel' : 'collapsible-panel';
+          const heroPanelTrigger = preview
+            .locator(`[data-slot="${example}-trigger"]`)
+            .first();
+          const heroPanel = preview
+            .locator(`[data-slot="${panelSlot}"]`)
+            .first();
+
+          await preview.scrollIntoViewIfNeeded();
+
+          if (
+            (await heroPanelTrigger.getAttribute('aria-expanded')) !== 'true'
+          ) {
+            await heroPanelTrigger.click();
+            await waitForHeight(
+              heroPanel,
+              (height) => height > 1,
+              `${example} hero open`
+            );
+            await page.waitForTimeout(300);
+          }
+
+          if (
+            (await heroPanelTrigger.getAttribute('aria-expanded')) !== 'true'
+          ) {
+            throw new Error(`${example} hero did not expand`);
+          }
+        } else if (example === 'sidebar') {
+          const heroSidebar = preview.locator('[data-slot="sidebar"]').first();
+          const heroSidebarTrigger = preview.locator(
+            '[data-slot="sidebar-trigger"]'
+          );
+
+          await preview.scrollIntoViewIfNeeded();
+
+          if ((await heroSidebar.getAttribute('data-state')) === 'collapsed') {
+            await heroSidebarTrigger.click();
+            await page.waitForFunction(
+              (selector) =>
+                document.querySelector(selector)?.getAttribute('data-state') ===
+                'expanded',
+              `${captureSelector(example)} [data-slot="sidebar"]`,
+              { timeout: 5000 }
+            );
+            await page.waitForTimeout(300);
+          }
+
+          if ((await heroSidebar.getAttribute('data-state')) !== 'expanded') {
+            throw new Error('Sidebar hero did not expand');
+          }
+        } else if (example === 'checkbox') {
+          const heroControl = preview.getByRole('checkbox');
+
+          if ((await heroControl.getAttribute('aria-checked')) !== 'true') {
+            await heroControl.click();
+            await page.waitForTimeout(150);
+          }
+
+          if ((await heroControl.getAttribute('aria-checked')) !== 'true') {
+            throw new Error('Checkbox hero is not checked');
+          }
+        } else if (example === 'switch') {
+          const heroControl = preview.getByRole('switch');
+
+          if ((await heroControl.getAttribute('aria-checked')) !== 'true') {
+            await heroControl.click();
+            await page.waitForTimeout(400);
+          }
+
+          if ((await heroControl.getAttribute('aria-checked')) !== 'true') {
+            throw new Error('Switch hero is not on');
+          }
+        } else if (example === 'toggle') {
+          const heroToggle = preview.locator('[data-slot="toggle"]').first();
+          const isPressed = await heroToggle.evaluate(
+            (element) =>
+              element.getAttribute('aria-pressed') === 'true' ||
+              element.getAttribute('data-state') === 'on' ||
+              element.hasAttribute('data-pressed')
+          );
+
+          if (!isPressed) {
+            await heroToggle.click();
+            await page.waitForTimeout(150);
+          }
+
+          const pressedAfter = await heroToggle.evaluate(
+            (element) =>
+              element.getAttribute('aria-pressed') === 'true' ||
+              element.getAttribute('data-state') === 'on' ||
+              element.hasAttribute('data-pressed')
+          );
+
+          if (!pressedAfter) {
+            throw new Error('Toggle hero is not pressed');
+          }
+        } else if (example === 'toast') {
+          await preview.getByRole('button', { name: 'Default Toast' }).click();
+          const heroToast = page.locator('[data-slot="toast"]').last();
+
+          await heroToast.waitFor({ state: 'visible' });
+          await page.waitForFunction(
+            (selector) => {
+              const elements = document.querySelectorAll(selector);
+              const element = [...elements].at(-1);
+              return (
+                element instanceof HTMLElement &&
+                element.getBoundingClientRect().height > 20
+              );
+            },
+            '[data-slot="toast"]',
+            { timeout: 3000 }
+          );
+          const toastBox = await heroToast.boundingBox();
+
+          if (!toastBox || toastBox.width < 1 || toastBox.height < 1) {
+            throw new Error('Toast hero has no visible box');
+          }
+
+          heroClip = toastBox;
+        }
+
+        if (!heroClip) {
+          await preview.scrollIntoViewIfNeeded();
+          const shotPreviewBox = await preview.boundingBox();
+
+          if (!shotPreviewBox) {
+            throw new Error(`${example} preview has no visible box`);
+          }
+
+          heroClip = shotPreviewBox;
+        }
+
+        const clip = clampClipBox(heroClip);
+
+        if (clip.width < 1 || clip.height < 1) {
+          throw new Error(`${example} clip has no visible area`);
+        }
+
+        await page.screenshot({
           animations: 'disabled',
+          clip,
           path: join(outputDir, scheme, `${example}.png`),
         });
+        console.log(`${scheme}/${example}: ok ${clip.width}x${clip.height}`);
       } catch (error) {
+        console.error(
+          `${scheme}/${example}: failed: ${
+            error instanceof Error ? error.message : String(error)
+          }`
+        );
         failures.push(
           `${scheme}/${example}: ${
             error instanceof Error ? error.message : String(error)
@@ -3259,14 +3766,27 @@ const main = async () => {
       }
     }
 
-    await context.close();
+    await context?.close();
   };
 
   try {
-    await Promise.all(CAPTURE_SCHEMES.map((scheme) => captureScheme(scheme)));
+    server = await startServer();
+    browser = await chromium.launch();
+
+    await rm(outputDir, { force: true, recursive: true });
+
+    const results = await Promise.allSettled(
+      CAPTURE_SCHEMES.map((scheme) => captureScheme(scheme))
+    );
+    const rejected = results.find((result) => result.status === 'rejected');
+
+    if (rejected?.status === 'rejected') {
+      throw rejected.reason;
+    }
   } finally {
-    await browser.close();
-    server.stop();
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await teardown();
   }
 
   if (failures.length > 0) {
