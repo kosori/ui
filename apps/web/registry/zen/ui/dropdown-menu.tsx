@@ -376,7 +376,7 @@ export function MenuSubTrigger({
       {...props}
     >
       {children}
-      <IconChevronRight className='ms-auto -me-0.5 opacity-80' />
+      <IconChevronRight className='ms-auto -me-0.5 opacity-80 rtl:rotate-180' />
     </MenuPrimitive.SubmenuTrigger>
   );
 }

@@ -27,20 +27,20 @@ One row per Port, ordered alphabetically by kosori name.
 | autocomplete | autocomplete | 1298734859a47189abc821795ed082bc56b7dbe6de14859d539afc1adefc17d1 |
 | avatar | avatar | 2fe6b7b5551b8867a42f764d7616d8a271409432ce696d32611d0d4b74341e9b |
 | badge | badge | 60f73554b462ec5e2929ccc58c0522b069c07e1268dbfb67749c2837347b788b |
-| breadcrumb | breadcrumb | e420178801b8d72238f1274c722a7ca4e9f9834bd58c7a45ba8d71a645f83c79 |
+| breadcrumb | breadcrumb | 53ad267a0cad4c34d2c3e50969871cc0846dd00eb0c0965adf75e3f182614ec9 |
 | button | button | 1e65556bde3071f90f61825cf573aec74bdd8695824470bea3dae4d68a6b8fc8 |
 | button-group | group | d2392c54a90e353762779639971bb9aaa44759a7bda81ea0cf1462afbf4492b0 |
-| calendar | calendar | 547ebebda2747dadee61815f41448a2b6cecce3ad125806666df7595013896f0 |
+| calendar | calendar | 0e2ef51503ff071371c12f17fc4e84c3219e38c1214baa1e738275aff19b1468 |
 | card | card | b59dbc0bd5d61694fcf1948fb8134795b0f5a1bf0a28d8d6bc817297c73a006e |
 | checkbox | checkbox | a1b8b4180a39a47c47bd2b50e432d0911da6efe3b963b065b3b5cb8893760047 |
 | checkbox-group | checkbox-group | f78494035296e12c0ff602022338bb8f37a46f3a15647b53f0b2e8ac6c97f45e |
 | collapsible | collapsible | f70e7b9fde220ce5f039c93176a545a46a9b553ecdb23595a320e5163a95a1e8 |
 | combobox | combobox | dd8d7cfaa60c0e9b9a0ffa3f2334d43fbed05aaa67d0259fd4d89f2814c4689b |
 | command | command | 26f77d2322179cd7a5694d865e85362d492db053a91cb0ef7c51b573e45076a4 |
-| context-menu | context-menu | c7dd4deefe1b4180ea242c0a97c3cca9a5112bc6113e212413f11be4738432fc |
+| context-menu | context-menu | 17c19a3546e3a85aab7488d78f8dcdc2fcb9376dfc1bfe5dac5388c2e71f356c |
 | dialog | dialog | 29e99f5d39307acd3781ee0c8f78aabe6d637f667fb3b7893820e4621ddcce7b |
-| drawer | drawer | 5853db0687904d22f40ec8ad641a99df5bff4aa8049bbd82503a82aa556ded4e |
-| dropdown-menu | menu | 19ed2b219a4a3606488d6bf66d13055bce7b6d5d438f77a1caea5648e4c44aae |
+| drawer | drawer | f6854034f057fcc1b00766229e925dc3f8a7be37ffe32215030301d6d595e57b |
+| dropdown-menu | menu | cbc31e390f4f32efa5fbb147f74788d3afb31273a37ebb89f96079cc30c8facd |
 | empty | empty | c1d099ad14211cfd92dbf10c169c9e178e85ec82d0160d4f814ac73be3df257b |
 | field | field (absorbs fieldset) | 02ffda39f73f04638f580fd1fbb76e783cb252f9a87ecebdd62fb4bd0d1393ff |
 | form | form | c08b75b48a90dd349763720e4ffb5423ae348ec0ef43c8c96110695d6fcf7404 |
@@ -51,8 +51,8 @@ One row per Port, ordered alphabetically by kosori name.
 | kbd | kbd | ad8f26b95d8307f460316cd27a2b595d04069df2561395b5d39067a99e407cb5 |
 | label | label | edaf5fb049b3e2f27ddd70a6c6772c7d99e920c589b41019b8f4fa602113e695 |
 | meter | meter | f7f0b85f6878378c76e66887a111a1cb8476ebea84a2ebb4f6d41fe0fbad8653 |
-| number-field | number-field | e49f539416076d832d855e53be646fbc613ccaf0b419b8951f477267b81cdbde |
-| pagination | pagination | 4c3d048be127d228ad199b8555b833ffc26cd9506b4a75b4b298754833474993 |
+| number-field | number-field | 9cab897060b4c548904e5740e8491eb28f725cf8f57d682a6c9498b30576959a |
+| pagination | pagination | 05b9705c4c33f097cf579782ab19dfa02bc2a62c6e9dff3c700fa283ee50f5e4 |
 | popover | popover | ff9b981ce4e68b86a266f69480c59967c7065aacfa2d4ce927d91a1eff0035cf |
 | progress | progress | 605ea95436094735fc94d2ae38fd50df2dcce1617b2a67c504114bd0e55cc2b2 |
 | radio-group | radio-group | b2479e9967f0ba48d1acbb58a4fff7b919aa746bb8a61cbbff389baac02abbb7 |

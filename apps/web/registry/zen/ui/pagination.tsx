@@ -89,7 +89,7 @@ export function PaginationPrevious({
       size='default'
       {...props}
     >
-      <IconChevronLeft className='sm:-ms-1' />
+      <IconChevronLeft className='sm:-ms-1 rtl:rotate-180' />
       <span className='max-sm:hidden'>Previous</span>
     </PaginationLink>
   );
@@ -107,7 +107,7 @@ export function PaginationNext({
       {...props}
     >
       <span className='max-sm:hidden'>Next</span>
-      <IconChevronRight className='sm:-me-1' />
+      <IconChevronRight className='sm:-me-1 rtl:rotate-180' />
     </PaginationLink>
   );
 }
